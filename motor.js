@@ -1,10 +1,10 @@
-const BASE = process.env.SUPABASE_URL;
+const BASE = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const KEY = process.env.SUPABASE_SECRET_KEY;
 const TAMANO_LOTE = 50;
 const MAX_POR_CORRIDA = 2000;
 
 if (!BASE || !KEY) {
-  console.error('Faltan variables de entorno');
+  console.error('Faltan variables de entorno (SUPABASE_URL, SUPABASE_SECRET_KEY)');
   process.exit(1);
 }
 
@@ -25,15 +25,44 @@ async function api(path, options = {}) {
   return texto ? JSON.parse(texto) : null;
 }
 
-// SIMULADO: busca datos, arma el mensaje y devuelve el texto para guardar en envios
-async function enviar(envio) {
-  // Traemos los datos de la campaña (título, detalle, vigencia)
-  const camp = await api(`campanas?id=eq.${envio.campana_id}&select=variables`);
-  const variables = (camp && camp[0] && camp[0].variables) || {};
+// Precarga campañas y clientes del lote en 2 consultas en lugar de 2 por envío
+async function precargarDatosLote(lote, cacheCampanas) {
+  const campIdsNuevos = [...new Set(lote.map((e) => e.campana_id))].filter(
+    (id) => id && !cacheCampanas.has(id)
+  );
+  const cliIds = [...new Set(lote.map((e) => e.cliente_id))].filter(Boolean);
 
-  // Traemos el nombre del cliente
-  const cli = await api(`clientes?id=eq.${envio.cliente_id}&select=nombre`);
-  const nombre = (cli && cli[0] && cli[0].nombre) ? cli[0].nombre.trim() : null;
+  const promesas = [];
+
+  if (campIdsNuevos.length > 0) {
+    promesas.push(
+      api(`campanas?id=in.(${campIdsNuevos.join(',')})&select=id,variables`).then((filas) => {
+        for (const c of filas || []) cacheCampanas.set(c.id, c);
+      })
+    );
+  }
+
+  const mapaClientes = new Map();
+  if (cliIds.length > 0) {
+    promesas.push(
+      api(`clientes?id=in.(${cliIds.join(',')})&select=id,nombre,telefono`).then((filas) => {
+        for (const cli of filas || []) mapaClientes.set(cli.id, cli);
+      })
+    );
+  }
+
+  await Promise.all(promesas);
+  return mapaClientes;
+}
+
+// SIMULADO (paso previo a Meta Cloud API): arma el mensaje y devuelve el texto para guardar en envios
+async function enviar(envio, campana, cliente) {
+  if (!cliente || !cliente.telefono) {
+    return { ok: false, error: 'cliente sin telefono valido' };
+  }
+
+  const variables = (campana && campana.variables) || {};
+  const nombre = cliente.nombre ? cliente.nombre.trim() : null;
 
   // Armamos el texto simulado de WhatsApp
   const saludo = nombre ? `¡Hola ${nombre}!` : '¡Hola!';
@@ -56,6 +85,7 @@ async function main() {
   let reclamados = 0;
   let enviados = 0;
   let fallidos = 0;
+  const cacheCampanas = new Map();
 
   while (reclamados < MAX_POR_CORRIDA) {
     const lote = await api('rpc/reclamar_envios', {
@@ -65,15 +95,37 @@ async function main() {
     if (!lote || lote.length === 0) break;
     reclamados += lote.length;
 
+    const mapaClientes = await precargarDatosLote(lote, cacheCampanas);
+
     for (const envio of lote) {
+      const ahoraIso = new Date().toISOString();
       let cambio;
       try {
-        const r = await enviar(envio);
+        const r = await enviar(
+          envio,
+          cacheCampanas.get(envio.campana_id),
+          mapaClientes.get(envio.cliente_id)
+        );
         cambio = r.ok
-          ? { estado: 'enviado', wa_message_id: r.waMessageId, texto: r.texto }
-          : { estado: 'fallido', error: r.error || 'error desconocido' };
+          ? {
+              estado: 'enviado',
+              wa_message_id: r.waMessageId,
+              texto: r.texto,
+              enviado_en: ahoraIso,
+              actualizado_en: ahoraIso,
+              error: null,
+            }
+          : {
+              estado: 'fallido',
+              error: r.error || 'error desconocido',
+              actualizado_en: ahoraIso,
+            };
       } catch {
-        cambio = { estado: 'fallido', error: 'excepcion al enviar' };
+        cambio = {
+          estado: 'fallido',
+          error: 'excepcion al enviar',
+          actualizado_en: ahoraIso,
+        };
       }
       await api(`envios?id=eq.${envio.id}`, {
         method: 'PATCH',

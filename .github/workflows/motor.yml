@@ -22,3 +22,6 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          MODO_SIMULADO: ${{ vars.MODO_SIMULADO || 'true' }}
+          META_WHATSAPP_TOKEN: ${{ secrets.META_WHATSAPP_TOKEN }}
+          META_API_VERSION: ${{ vars.META_API_VERSION || 'v21.0' }}
